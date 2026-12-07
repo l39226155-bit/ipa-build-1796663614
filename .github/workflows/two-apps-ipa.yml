@@ -39,6 +39,42 @@ jobs:
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
           xcodebuild -version
 
+      # Upstream HEAD does not compile: SignalTrailWidget/SignalTrailWidget.swift
+      # calls WidgetSummaryState, which only exists in the app target
+      # (SignalTrail/Services/Persistence/WidgetSummaryPublisher.swift). The widget
+      # target is a file-system-synchronized group, so adding the type to that
+      # folder puts it in the extension without touching the Xcode project.
+      - name: Add the widget's missing summary state
+        working-directory: src
+        run: |
+          cat > SignalTrailWidget/WidgetSummaryState.swift <<'SWIFT'
+          import Foundation
+
+          enum WidgetSummaryState: Equatable {
+              case available
+              case empty
+              case stale
+              case unavailable
+
+              static func resolve(data: Data?, now: Date = Date(), staleAfter: TimeInterval = 6 * 60 * 60) -> WidgetSummaryState {
+                  guard let data else { return .empty }
+                  guard let payload = try? JSONDecoder().decode(WidgetSummaryStatusPayload.self, from: data) else {
+                      return .unavailable
+                  }
+                  guard payload.totalSessionCount > 0 else { return .empty }
+                  if now.timeIntervalSince(payload.updatedAt) > staleAfter {
+                      return .stale
+                  }
+                  return .available
+              }
+          }
+
+          private struct WidgetSummaryStatusPayload: Decodable {
+              let updatedAt: Date
+              let totalSessionCount: Int
+          }
+          SWIFT
+
       - name: Build Release without signing
         working-directory: src
         run: |
