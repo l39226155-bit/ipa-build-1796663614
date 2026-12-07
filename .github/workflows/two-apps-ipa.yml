@@ -1,0 +1,162 @@
+name: two apps IPA
+
+# Builds two independent iOS apps from their upstream repositories as unsigned
+# Release IPAs. An IPA holds exactly one app bundle, so this produces one IPA
+# per app; the two cannot be merged into a single Payload.
+#
+#   SignalTrail  https://github.com/IntervalMedia/SignalTrail   @ 9609f032b0d9a7a3fae57d23e74b2b23bb452000
+#   FlipperHero  https://github.com/flipper-hero/ios-app        @ 019e11f617a08fc84ca53a2ac80091898c83a3f3
+#
+# No secrets are needed: both apps are built with code signing disabled and
+# re-signed later on the PC (Sideloadly / AltStore / Apple Configurator).
+
+on:
+  push:
+    branches:
+      - main
+      - ipa/signaltrail-flipperhero
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  signaltrail:
+    name: SignalTrail unsigned IPA
+    runs-on: macos-15
+    steps:
+      - name: Check out SignalTrail
+        uses: actions/checkout@v4
+        with:
+          repository: IntervalMedia/SignalTrail
+          ref: 9609f032b0d9a7a3fae57d23e74b2b23bb452000
+          path: src
+          persist-credentials: false
+
+      - name: Select newest stable Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          xcodebuild -version
+
+      - name: Build Release without signing
+        working-directory: src
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project SignalTrail.xcodeproj \
+            -scheme SignalTrail \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Verify and package
+        working-directory: src
+        run: |
+          set -euo pipefail
+          APP="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name 'SignalTrail.app' | head -n 1)"
+          test -n "$APP" || { echo "::error::No SignalTrail.app was produced"; exit 1; }
+          test -f "$APP/SignalTrail" || { echo "::error::App binary missing"; exit 1; }
+          test -f "$APP/Assets.car" || { echo "::error::Compiled asset catalog missing"; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          echo "embedded extensions:"; ls "$APP/PlugIns" 2>/dev/null || echo "  none"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          ( cd build && zip -qry SignalTrail.ipa Payload && rm -rf Payload )
+          shasum -a 256 build/SignalTrail.ipa | tee build/SignalTrail.ipa.sha256
+          unzip -p build/SignalTrail.ipa Payload/SignalTrail.app/SignalTrail > /tmp/st-binary
+          file /tmp/st-binary
+          lipo -archs /tmp/st-binary | tee /tmp/st-archs
+          grep -q arm64 /tmp/st-archs || { echo "::error::The app binary is not arm64"; exit 1; }
+
+      - name: Upload SignalTrail IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SignalTrail-ipa
+          path: |
+            src/build/SignalTrail.ipa
+            src/build/SignalTrail.ipa.sha256
+          retention-days: 30
+
+  flipperhero:
+    name: FlipperHero unsigned IPA
+    runs-on: macos-15
+    steps:
+      - name: Check out FlipperHero
+        uses: actions/checkout@v4
+        with:
+          repository: flipper-hero/ios-app
+          ref: 019e11f617a08fc84ca53a2ac80091898c83a3f3
+          path: src
+          persist-credentials: false
+
+      - name: Select newest stable Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          xcodebuild -version
+
+      - name: Install XcodeGen and generate the project
+        working-directory: src
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          cat > Config/Local.xcconfig <<'CFG'
+          DEVELOPMENT_TEAM =
+          BUNDLE_ID_PREFIX = dev.lukas
+          CFG
+          xcodegen generate
+
+      - name: Build Release without signing
+        working-directory: src
+        env:
+          NSUnbufferedIO: "YES"
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project FlipperHero.xcodeproj \
+            -scheme FlipperHero \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Verify and package
+        working-directory: src
+        run: |
+          set -euo pipefail
+          APP="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name 'FlipperHero.app' | head -n 1)"
+          test -n "$APP" || { echo "::error::No FlipperHero.app was produced"; exit 1; }
+          test -f "$APP/FlipperHero" || { echo "::error::App binary missing"; exit 1; }
+          test -f "$APP/Assets.car" || { echo "::error::Compiled asset catalog missing"; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          echo "embedded extensions:"; ls "$APP/PlugIns" 2>/dev/null || echo "  none"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          ( cd build && zip -qry FlipperHero.ipa Payload && rm -rf Payload )
+          shasum -a 256 build/FlipperHero.ipa | tee build/FlipperHero.ipa.sha256
+          unzip -p build/FlipperHero.ipa Payload/FlipperHero.app/FlipperHero > /tmp/fh-binary
+          file /tmp/fh-binary
+          lipo -archs /tmp/fh-binary | tee /tmp/fh-archs
+          grep -q arm64 /tmp/fh-archs || { echo "::error::The app binary is not arm64"; exit 1; }
+
+      - name: Upload FlipperHero IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlipperHero-ipa
+          path: |
+            src/build/FlipperHero.ipa
+            src/build/FlipperHero.ipa.sha256
+          retention-days: 30
